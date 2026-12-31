@@ -72,7 +72,10 @@ param(
     [switch]$NurDeviceConfigurations,
 
     [Parameter(Mandatory = $false)]
-    [string]$ExportPfad = "$PSScriptRoot\PolicyAssignment-$(Get-Date -Format 'yyyyMMdd-HHmmss').csv"
+    [string]$ExportPfad = "$PSScriptRoot\PolicyAssignment-$(Get-Date -Format 'yyyyMMdd-HHmmss').csv",
+
+    [Parameter(Mandatory = $false)]
+    [switch]$ZuweisungenEntfernen
 )
 
 $ErrorActionPreference = "Stop"
@@ -302,6 +305,63 @@ function Set-PolicyZuweisung {
         }
     }
     return $true
+}
+
+function Remove-AlleZuweisungen {
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [array]$Policies,
+        [hashtable]$Stats
+    )
+
+    Write-Host ""
+    Write-ColorOutput "ALLE ZUWEISUNGEN ENTFERNEN" "Fehler"
+    Write-Host "  Dieser Modus entfernt sämtliche Zuweisungen von $($Policies.Count) Windows-Policies." -ForegroundColor White
+    Write-Host "  Policies ohne Zuweisung werden von Intune nicht mehr auf Geräte/User angewendet!" -ForegroundColor Yellow
+    Write-Host ""
+
+    $bestaetigung = Read-Host "  Wirklich alle Zuweisungen von $($Policies.Count) Policies entfernen? [JA/N]"
+    if ($bestaetigung -ne "JA") {
+        Write-ColorOutput "Abgebrochen." "Warnung"
+        return
+    }
+
+    $body = '{"assignments":[]}'
+    $index = 0
+
+    foreach ($policy in $Policies) {
+        $index++
+        $uri = "$GraphBaseUri/deviceManagement/$($policy.PolicyType)/$($policy.id)/assign"
+
+        Write-Host "  [$index/$($Policies.Count)] " -ForegroundColor DarkGray -NoNewline
+        Write-Host $policy.displayName -ForegroundColor White -NoNewline
+
+        if ($PSCmdlet.ShouldProcess($policy.id, "Zuweisungen entfernen")) {
+            try {
+                Invoke-MgGraphRequest -Method POST -Uri $uri -Body $body -ContentType "application/json" -ErrorAction Stop
+                Write-Host " ✓" -ForegroundColor Green
+                $Stats.Erfolgreich++
+
+                $Stats.Protokoll += [PSCustomObject]@{
+                    Timestamp        = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
+                    PolicyName       = $policy.displayName
+                    PolicyId         = $policy.id
+                    PolicyType       = $policy.PolicyType
+                    Kategorie        = $policy.Kategorie
+                    NeueZuweisung    = "ENTFERNT"
+                    FilterName       = ""
+                    FilterId         = ""
+                    FilterTyp        = ""
+                    Empfehlung       = ""
+                    EmpfehlungGefolgt = $false
+                }
+            }
+            catch {
+                Write-Host " ✗ $($_.Exception.Message)" -ForegroundColor Red
+                $Stats.Fehler++
+            }
+        }
+    }
 }
 
 function Show-FilterAuswahl {
@@ -680,31 +740,75 @@ if ($allePolicies.Count -eq 0) {
     exit 0
 }
 
-$bestaetigung = Read-Host "Alle $($allePolicies.Count) Windows-Policies einzeln bearbeiten? [J/N]"
-if ($bestaetigung -notin @("J", "j")) {
-    Write-ColorOutput "Abgebrochen." "Warnung"
+# ============================================================================
+# MODUS: ALLE ZUWEISUNGEN ENTFERNEN
+# ============================================================================
+
+if ($ZuweisungenEntfernen) {
+    $stats = @{
+        Erfolgreich   = 0
+        Uebersprungen = 0
+        Fehler        = 0
+        Protokoll     = [System.Collections.Generic.List[PSCustomObject]]::new()
+    }
+
+    Remove-AlleZuweisungen -Policies $allePolicies -Stats $stats
+
+    if ($stats.Protokoll.Count -gt 0) {
+        try {
+            $stats.Protokoll | Export-Csv -Path $ExportPfad -NoTypeInformation -Encoding UTF8 -Delimiter ";"
+            Write-ColorOutput "Protokoll gespeichert: $ExportPfad" "Erfolg"
+        }
+        catch {
+            Write-ColorOutput "Protokoll konnte nicht gespeichert werden: $($_.Exception.Message)" "Warnung"
+        }
+    }
+
+    Write-Host ""
+    Write-ColorOutput "  Erfolgreich entfernt: $($stats.Erfolgreich)" "Erfolg"
+    if ($stats.Fehler -gt 0) {
+        Write-ColorOutput "  Fehler:               $($stats.Fehler)" "Fehler"
+    }
+    Write-Host ""
     exit 0
 }
 
-Write-Host ""
-Write-Host "  Zuweisungsart-Modus:" -ForegroundColor White
-Write-Host "  [1] Manuell – Zuweisungsart pro Policy selbst wählen" -ForegroundColor White
-Write-Host "  [2] Auto    – Empfehlung automatisch anwenden, Filter pro Policy abfragen" -ForegroundColor White
-Write-Host "  [3] Auto+   – Empfehlung automatisch anwenden, ohne Filter (schnellster Modus)" -ForegroundColor White
-Write-Host ""
-$modusEingabe = Read-Host "  Modus wählen [1]"
+$bestaetigung = Read-Host "Alle $($allePolicies.Count) Windows-Policies einzeln bearbeiten? [J/N]"
+if ($bestaetigung -notin @("J", "j")) {
+    Write-Host ""
+    Write-ColorOutput "  Bulk-Modus: Empfehlungen für alle Policies automatisch anwenden?" "Info"
+    Write-Host "  Alle Zuweisungen werden ohne Rückfrage pro Policy gesetzt (kein Filter)." -ForegroundColor White
+    Write-Host ""
+    $bulkBestaetigung = Read-Host "  Empfehlungen für alle $($allePolicies.Count) Policies im Bulk anwenden? [J = Bulk starten / N = Beenden]"
+    if ($bulkBestaetigung -notin @("J", "j")) {
+        Write-ColorOutput "Abgebrochen." "Warnung"
+        exit 0
+    }
+    $autoModus = "EmpfehlungOhneFilter"
+    Write-ColorOutput "  → Bulk-Modus aktiv: Empfehlungen werden automatisch gesetzt, kein Filter." "Empfehlung"
+    Write-Host ""
+}
+else {
+    Write-Host ""
+    Write-Host "  Zuweisungsart-Modus:" -ForegroundColor White
+    Write-Host "  [1] Manuell – Zuweisungsart pro Policy selbst wählen" -ForegroundColor White
+    Write-Host "  [2] Auto    – Empfehlung automatisch anwenden, Filter pro Policy abfragen" -ForegroundColor White
+    Write-Host "  [3] Auto+   – Empfehlung automatisch anwenden, ohne Filter (schnellster Modus)" -ForegroundColor White
+    Write-Host ""
+    $modusEingabe = Read-Host "  Modus wählen [1]"
 
-$autoModus = switch ($modusEingabe) {
-    "2"     { "EmpfehlungMitFilter" }
-    "3"     { "EmpfehlungOhneFilter" }
-    default { "Manuell" }
+    $autoModus = switch ($modusEingabe) {
+        "2"     { "EmpfehlungMitFilter" }
+        "3"     { "EmpfehlungOhneFilter" }
+        default { "Manuell" }
+    }
 }
 
-if ($autoModus -ne "Manuell") {
+if ($autoModus -ne "Manuell" -and $bestaetigung -in @("J", "j")) {
     Write-ColorOutput "  → Auto-Modus aktiv: Empfehlung wird pro Policy automatisch gesetzt." "Empfehlung"
     Write-ColorOutput "    Mit [S] kann jede Policy übersprungen werden." "Empfehlung"
+    Write-Host ""
 }
-Write-Host ""
 
 # ============================================================================
 # INTERAKTIVE BEARBEITUNG

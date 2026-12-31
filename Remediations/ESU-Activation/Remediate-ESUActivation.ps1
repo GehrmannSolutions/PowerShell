@@ -22,6 +22,7 @@
     V1.0, 26.02.2026 - Erstversion
     V1.1, 04.03.2026 - Registry-Key wird automatisch angelegt damit OMA-URI greift (stufenweise)
     V1.2, 08.03.2026 - MAK-Key direkt als Variable (Registry CSP deprecated, OMA-URI nicht unterstuetzt)
+    V1.3, 08.03.2026 - Fix: EndBoundary explizit gesetzt um HRESULT 0x80041319 bei Register-ScheduledTask zu beheben
 #>
 
 # === KONFIGURATION - MAK-Key hier eintragen ===
@@ -129,6 +130,7 @@ catch {
     # Task als angemeldeter User erstellen und sofort ausfuehren
     $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$scriptPath`""
     $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(5)
+    $trigger.EndBoundary = (Get-Date).AddMinutes(10).ToString("s")
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -DeleteExpiredTaskAfter (New-TimeSpan -Minutes 5)
 
     Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -User $loggedOnUser -RunLevel Limited -Force | Out-Null

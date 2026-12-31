@@ -1,3 +1,26 @@
+# Reports / Exporte / Logs (enthalten Kunden- bzw. Tenantdaten)
 *.html
 *.log
 *.csv
+*.xlsx
+Logs/
+
+# Lokale Konfiguration mit Zugangsdaten (Vorlage: config.example.json)
+Win32Apps/SynologyDriveClient/Source/config.json
+
+# Build-Artefakte / Fremd-Binaries fuer Win32-Pakete
+*.intunewin
+*.msi
+IntuneWinAppUtil.exe
+Output/
+
+# Secrets / Credentials
+*.pfx
+*.pem
+*.key
+*credentials*.xml
+.env
+local.settings.json
+
+# Claude Code lokal
+.claude/settings.local.json

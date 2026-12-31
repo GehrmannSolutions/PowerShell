@@ -1,0 +1,28 @@
+{
+  "connections": [
+    {
+      "server_address": "NAS-IP-ODER-DDNS",
+      "username": "deploy-admin",
+      "password": "PASSWORT-HIER-EINTRAGEN",
+      "as_user": "$",
+      "enable_ssl": true,
+      "allow_untrusted_certificate": false,
+      "sync_sessions": [
+        {
+          "sharefolder": "home",
+          "remote_path": "/",
+          "local_path": "C:\\Users\\$\\SynologyDrive",
+          "sync_direction": 0,
+          "use_ondemand_sync": true
+        }
+      ]
+    }
+  ],
+  "global_settings": {
+    "general": {
+      "enable_startup": true,
+      "relink_policy": 0,
+      "conflict_policy": 0
+    }
+  }
+}

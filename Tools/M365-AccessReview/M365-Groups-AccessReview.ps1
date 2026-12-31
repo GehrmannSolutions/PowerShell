@@ -52,7 +52,7 @@ function Write-ColorOutput {
 }
 
 $script:HtmlReport = @()
-$script:TotalSteps = 11
+$script:TotalSteps = 15
 $script:CurrentStep = 0
 
 function Step {
@@ -206,7 +206,8 @@ $scopes = @(
     "Organization.Read.All",
     "User.Read.All",
     "SharePointTenantSettings.Read.All",
-    "Sites.Read.All"
+    "Sites.Read.All",
+    "Tasks.Read"
 )
 
 try {
@@ -497,10 +498,16 @@ try {
         }
         try {
             $site = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/groups/$($grp.Id)/sites/root?`$select=id,displayName,webUrl" -ErrorAction Stop
+            $owners = Get-MgGroupOwner -GroupId $grp.Id -All -ErrorAction SilentlyContinue
+            $ownerNames = ($owners | ForEach-Object {
+                $u = Get-MgUser -UserId $_.Id -ErrorAction SilentlyContinue
+                if ($u) { $u.DisplayName } else { $_.Id }
+            }) -join ", "
             $groupSites += [PSCustomObject]@{
                 GroupName   = $grp.DisplayName
                 SiteName    = $site.displayName
                 WebUrl      = $site.webUrl
+                Owners      = if ($ownerNames) { $ownerNames } else { "Kein Owner" }
             }
         } catch {
             # Manche Gruppen haben keine Site (z.B. nur Mail-Gruppen)
@@ -515,9 +522,10 @@ try {
     $html += "</ul>"
 
     if ($groupSites.Count -gt 0) {
-        $html += "<table><tr><th>Gruppenname</th><th>Site-URL</th></tr>"
+        $html += "<table><tr><th>Gruppenname</th><th>Owners</th><th>Site-URL</th></tr>"
         foreach ($gs in $groupSites | Sort-Object GroupName) {
-            $html += "<tr><td>$($gs.GroupName)</td><td><code>$($gs.WebUrl)</code></td></tr>"
+            $ownerDisplay = if ($gs.Owners -eq "Kein Owner") { "<span class='status-disabled'>Kein Owner</span>" } else { $gs.Owners }
+            $html += "<tr><td>$($gs.GroupName)</td><td>$ownerDisplay</td><td><code>$($gs.WebUrl)</code></td></tr>"
         }
         $html += "</table>"
     }
@@ -832,6 +840,227 @@ try {
 
     Write-ColorOutput "  Admin-Rollen analysiert" -Type Success
     Add-ReportSection -Title "Administrative Rollen" -Content $html -Status "Info"
+} catch {
+    Write-ColorOutput "  Fehler: $($_.Exception.Message)" -Type Error
+}
+
+# ============================================================================
+# Schritt 13: M365-Gruppen Vollübersicht (Owners, direkte + indirekte Mitglieder)
+# ============================================================================
+
+Step "Analysiere M365-Gruppen: Owners und Mitglieder (direkt + transitiv)..."
+
+try {
+    Write-ColorOutput "  Lade alle M365-Gruppen..." -Type Info
+    $allM365Groups = Get-MgGroup -Filter "groupTypes/any(c:c eq 'Unified')" -All `
+        -Property Id,DisplayName,Mail,Visibility,CreatedDateTime,ResourceProvisioningOptions
+
+    Write-ColorOutput "  Verarbeite $($allM365Groups.Count) Gruppen (Owners + Mitglieder)..." -Type Info
+
+    # Ergebnisse cachen fuer spaetere Wiederverwendung in Teams- und Planner-Sektion
+    $script:groupCache = @{}
+
+    $counter = 0
+    foreach ($group in $allM365Groups) {
+        $counter++
+        Write-Progress -Activity "Analysiere M365-Gruppen" `
+            -Status "$counter/$($allM365Groups.Count): $($group.DisplayName)" `
+            -PercentComplete (($counter / $allM365Groups.Count) * 100)
+
+        # Owners
+        $owners = Get-MgGroupOwner -GroupId $group.Id -All -ErrorAction SilentlyContinue
+        $ownerObjects = $owners | ForEach-Object {
+            $u = Get-MgUser -UserId $_.Id -ErrorAction SilentlyContinue
+            if ($u) { [PSCustomObject]@{ DisplayName = $u.DisplayName; UPN = $u.UserPrincipalName } }
+        }
+
+        # Direkte Mitglieder
+        $directMembers = Get-MgGroupMember -GroupId $group.Id -All -ErrorAction SilentlyContinue
+        $directCount   = @($directMembers).Count
+
+        # Transitive (indirekte) Mitglieder - zaehlt auch Mitglieder verschachtelter Gruppen
+        $transitiveCount = $directCount
+        try {
+            $transitiveCount = Invoke-MgGraphRequest -Method GET `
+                -Uri "https://graph.microsoft.com/v1.0/groups/$($group.Id)/transitiveMembers/`$count" `
+                -Headers @{ 'ConsistencyLevel' = 'eventual' } -ErrorAction Stop
+        } catch {}
+
+        $isTeam = $group.ResourceProvisioningOptions -contains 'Team'
+
+        $script:groupCache[$group.Id] = [PSCustomObject]@{
+            Group           = $group
+            Owners          = @($ownerObjects)
+            DirectCount     = $directCount
+            TransitiveCount = $transitiveCount
+            IsTeam          = $isTeam
+        }
+    }
+    Write-Progress -Activity "Analysiere M365-Gruppen" -Completed
+
+    # HTML-Report aufbauen
+    $noOwnerCount = ($script:groupCache.Values | Where-Object { $_.Owners.Count -eq 0 }).Count
+    $html  = "<p><strong>Gesamt:</strong> $($allM365Groups.Count) M365-Gruppen"
+    $html += " &nbsp;|&nbsp; davon Teams: <strong>$(($script:groupCache.Values | Where-Object { $_.IsTeam }).Count)</strong>"
+    $html += " &nbsp;|&nbsp; ohne Owner: <strong>$noOwnerCount</strong></p>"
+
+    if ($noOwnerCount -gt 0) {
+        $html += "<div class='warning-box'>$noOwnerCount Gruppen haben keinen Owner - diese koennen nicht mehr verwaltet werden!</div>"
+    }
+
+    $html += "<table><tr><th>Gruppe</th><th>Typ</th><th>Owners</th><th>Direkte Mitglieder</th><th>Transitive Mitglieder</th><th>Sichtbarkeit</th><th>Erstellt</th></tr>"
+
+    foreach ($entry in $script:groupCache.Values | Sort-Object { $_.Group.DisplayName }) {
+        $g = $entry.Group
+
+        $ownerHtml = if ($entry.Owners.Count -gt 0) {
+            ($entry.Owners | ForEach-Object { "$($_.DisplayName) <code>($($_.UPN))</code>" }) -join "<br>"
+        } else {
+            "<span class='status-disabled'>Kein Owner</span>"
+        }
+
+        $typHtml    = if ($entry.IsTeam) { "<span style='color:#6264a7;font-weight:bold'>Team</span>" } else { "M365-Gruppe" }
+        $indirekt   = [int]$entry.TransitiveCount - [int]$entry.DirectCount
+        $memberHtml = "$($entry.DirectCount) direkt"
+        if ($indirekt -gt 0) { $memberHtml += " + <strong>$indirekt</strong> indirekt" }
+
+        $html += "<tr>"
+        $html += "<td><strong>$($g.DisplayName)</strong>$(if($g.Mail){"<br><small><code>$($g.Mail)</code></small>"})</td>"
+        $html += "<td>$typHtml</td>"
+        $html += "<td>$ownerHtml</td>"
+        $html += "<td>$($entry.DirectCount)</td>"
+        $html += "<td>$([int]$entry.TransitiveCount)$(if($indirekt -gt 0){"<br><small>($indirekt indirekt)</small>"})</td>"
+        $html += "<td>$($g.Visibility)</td>"
+        $html += "<td>$($g.CreatedDateTime.ToString('dd.MM.yyyy'))</td>"
+        $html += "</tr>"
+    }
+    $html += "</table>"
+
+    $status = if ($noOwnerCount -gt 0) { "Warning" } else { "Success" }
+    Write-ColorOutput "  $($allM365Groups.Count) Gruppen analysiert ($noOwnerCount ohne Owner)" -Type $(if ($noOwnerCount -gt 0) { "Warning" } else { "Success" })
+    Add-ReportSection -Title "M365-Gruppen: Owners und Mitglieder (direkt + transitiv)" -Content $html -Status $status
+
+} catch {
+    Write-ColorOutput "  Fehler: $($_.Exception.Message)" -Type Error
+}
+
+# ============================================================================
+# Schritt 14: Microsoft Teams Übersicht mit Owners
+# ============================================================================
+
+Step "Analysiere Microsoft Teams mit Owners und Kanaelen..."
+
+try {
+    $teamsEntries = $script:groupCache.Values | Where-Object { $_.IsTeam } | Sort-Object { $_.Group.DisplayName }
+
+    if (-not $teamsEntries -or @($teamsEntries).Count -eq 0) {
+        Add-ReportSection -Title "Microsoft Teams - Übersicht" -Content "<div class='info-box'>Keine Teams gefunden.</div>" -Status "Info"
+    } else {
+        $html  = "<p><strong>Gesamt:</strong> $(@($teamsEntries).Count) Teams</p>"
+        $html += "<table><tr><th>Team</th><th>Owners</th><th>Direkte Mitglieder</th><th>Transitive Mitglieder</th><th>Sichtbarkeit</th><th>Kanaele</th></tr>"
+
+        foreach ($entry in $teamsEntries) {
+            $g = $entry.Group
+
+            $ownerHtml = if ($entry.Owners.Count -gt 0) {
+                ($entry.Owners | ForEach-Object { "$($_.DisplayName) <code>($($_.UPN))</code>" }) -join "<br>"
+            } else {
+                "<span class='status-disabled'>Kein Owner</span>"
+            }
+
+            $indirekt   = [int]$entry.TransitiveCount - [int]$entry.DirectCount
+            $memberHtml = "$($entry.DirectCount)"
+            if ($indirekt -gt 0) { $memberHtml += " <small>(+ $indirekt indirekt)</small>" }
+
+            # Kanaele via Graph
+            $channelCount = "N/A"
+            try {
+                $channelResponse = Invoke-MgGraphRequest -Method GET `
+                    -Uri "https://graph.microsoft.com/v1.0/teams/$($g.Id)/channels?`$select=id" -ErrorAction Stop
+                $channelCount = @($channelResponse.value).Count
+            } catch {}
+
+            $html += "<tr>"
+            $html += "<td><strong>$($g.DisplayName)</strong>$(if($g.Mail){"<br><small><code>$($g.Mail)</code></small>"})</td>"
+            $html += "<td>$ownerHtml</td>"
+            $html += "<td>$memberHtml</td>"
+            $html += "<td>$([int]$entry.TransitiveCount)</td>"
+            $html += "<td>$($g.Visibility)</td>"
+            $html += "<td>$channelCount</td>"
+            $html += "</tr>"
+        }
+        $html += "</table>"
+
+        $noOwnerTeams = @($teamsEntries | Where-Object { $_.Owners.Count -eq 0 }).Count
+        $status = if ($noOwnerTeams -gt 0) { "Warning" } else { "Info" }
+        Write-ColorOutput "  $(@($teamsEntries).Count) Teams analysiert" -Type Success
+        Add-ReportSection -Title "Microsoft Teams - Übersicht mit Owners" -Content $html -Status $status
+    }
+} catch {
+    Write-ColorOutput "  Fehler: $($_.Exception.Message)" -Type Error
+}
+
+# ============================================================================
+# Schritt 15: Planner - Pläne pro Gruppe/Team
+# ============================================================================
+
+Step "Analysiere Planner-Plaene..."
+
+try {
+    $allPlans = [System.Collections.Generic.List[PSCustomObject]]::new()
+    $counter  = 0
+
+    foreach ($entry in $script:groupCache.Values) {
+        $counter++
+        if ($counter % 20 -eq 0) {
+            Write-Progress -Activity "Lade Planner-Plaene" `
+                -Status "$counter/$($script:groupCache.Count)" `
+                -PercentComplete (($counter / $script:groupCache.Count) * 100)
+        }
+        try {
+            $plansResponse = Invoke-MgGraphRequest -Method GET `
+                -Uri "https://graph.microsoft.com/v1.0/groups/$($entry.Group.Id)/planner/plans" -ErrorAction Stop
+            foreach ($plan in $plansResponse.value) {
+                $allPlans.Add([PSCustomObject]@{
+                    PlanTitle   = $plan.title
+                    GroupName   = $entry.Group.DisplayName
+                    IsTeam      = $entry.IsTeam
+                    Owners      = $entry.Owners
+                    CreatedDate = if ($plan.createdDateTime) { [datetime]$plan.createdDateTime } else { $null }
+                })
+            }
+        } catch {}
+    }
+    Write-Progress -Activity "Lade Planner-Plaene" -Completed
+
+    if ($allPlans.Count -eq 0) {
+        $html = "<div class='info-box'>Keine Planner-Plaene gefunden.</div>"
+        Add-ReportSection -Title "Planner - Pläne" -Content $html -Status "Info"
+    } else {
+        $html  = "<p><strong>Gesamt:</strong> $($allPlans.Count) Planner-Plaene in $($script:groupCache.Count) Gruppen/Teams</p>"
+        $html += "<table><tr><th>Plan</th><th>Gruppe / Team</th><th>Owners der Gruppe</th><th>Erstellt</th></tr>"
+
+        foreach ($plan in $allPlans | Sort-Object GroupName, PlanTitle) {
+            $typLabel   = if ($plan.IsTeam) { "<span style='color:#6264a7'>Team</span>" } else { "Gruppe" }
+            $ownerHtml  = if ($plan.Owners.Count -gt 0) {
+                ($plan.Owners | ForEach-Object { $_.DisplayName }) -join ", "
+            } else {
+                "<span class='status-disabled'>Kein Owner</span>"
+            }
+            $createdStr = if ($plan.CreatedDate) { $plan.CreatedDate.ToString('dd.MM.yyyy') } else { "-" }
+
+            $html += "<tr>"
+            $html += "<td><strong>$($plan.PlanTitle)</strong></td>"
+            $html += "<td>$($plan.GroupName) <small>($typLabel)</small></td>"
+            $html += "<td>$ownerHtml</td>"
+            $html += "<td>$createdStr</td>"
+            $html += "</tr>"
+        }
+        $html += "</table>"
+
+        Write-ColorOutput "  $($allPlans.Count) Planner-Plaene gefunden" -Type Success
+        Add-ReportSection -Title "Planner - Pläne" -Content $html -Status "Info"
+    }
 } catch {
     Write-ColorOutput "  Fehler: $($_.Exception.Message)" -Type Error
 }
